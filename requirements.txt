@@ -1,0 +1,7 @@
+pymupdf
+pdfplumber
+openpyxl
+pillow
+numpy
+pandas
+streamlit
