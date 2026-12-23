@@ -7,6 +7,7 @@ Run:  python voter_pdf_to_excel.py            (opens a file picker)
 Creates <pdf name>.xlsx next to the PDF with one row per voter card.
 Requires: pip install pymupdf openpyxl
 """
+import difflib
 import os
 import re
 import shutil
@@ -43,7 +44,7 @@ def relation_value(line, m):
 
 COLUMNS = ["Serial No", "EPIC No", "Name", "Relation Type", "Relative Name",
            "House Number", "Age", "Gender", "Assembly Constituency",
-           "Section", "Part No", "Page"]
+           "Section", "Part No", "Page", "Note"]
 
 
 def page_header(text):
@@ -60,18 +61,23 @@ def page_header(text):
 
 
 def group_lines(words, tol=10):
-    """Group words (x0,y0,x1,y1,text) into lines top->bottom, left->right."""
-    lines = []
-    for w in sorted(words, key=lambda w: (w[1], w[0])):
-        if lines and abs(lines[-1][0] - w[1]) <= tol:
+    """Group words (x0,y0,x1,y1,text) into lines top->bottom, left->right.
+    A word joins the current line when its vertical centre is within `tol` of the
+    line's average centre: words of one printed line can sit at different heights
+    ("plot 2 gat 128 no no")."""
+    lines = []                         # [sum of centres, words]
+    for w in sorted(words, key=lambda w: ((w[1] + w[3]) / 2, w[0])):
+        mid = (w[1] + w[3]) / 2
+        if lines and abs(lines[-1][0] / len(lines[-1][1]) - mid) <= tol:
+            lines[-1][0] += mid
             lines[-1][1].append(w)
         else:
-            lines.append([w[1], [w]])
+            lines.append([mid, [w]])
     return [" ".join(x[4] for x in sorted(ws, key=lambda x: x[0])) for _, ws in lines]
 
 
 # Some PDFs contain Cyrillic look-alike letters (e.g. "ВНОТ"); map them to English.
-CYRILLIC_FIX = str.maketrans("АВЕКМНОРСТХУаеорсхукь", "ABEKMHOPCTXYaeopcxykb")
+CYRILLIC_FIX = str.maketrans("АВЕКМНОРСТХУаеорсхукьІі", "ABEKMHOPCTXYaeopcxykbIi")
 
 
 def after_label(line, label_re):
@@ -257,17 +263,36 @@ def repair_ocr_epics(words):
     return fixed
 
 
-def extract(pdf_path=None, pdf_bytes=None, progress=None, skip_pages=SKIP_FIRST_PAGES):
+def page_is_scanned(page):
+    """True when one image covers (nearly) the whole page, i.e. a scanned page.
+    Such pages may still carry a hidden text layer made by someone else's OCR."""
+    area = abs(page.rect)
+    return any(abs(fitz.Rect(i["bbox"]) & page.rect) > 0.8 * area
+               for i in page.get_image_info())
+
+
+def extract(pdf_path=None, pdf_bytes=None, progress=None, skip_pages=SKIP_FIRST_PAGES,
+            ocr="auto"):
     """Read voter cards from a PDF path or from raw PDF bytes (e.g. an upload).
     `skip_pages` is either an int (skip the first N pages) or a collection of
     1-based page numbers to skip (e.g. {1, 2, 30}).
+    `ocr`: "auto" = OCR every scanned page and, where the PDF also has a hidden text
+    layer, combine both readings word by word; "always" = OCR every page;
+    "never" = only use the PDF's own text.
     progress(page_no, total_pages, voters_so_far) is called after each page."""
     doc = fitz.open(stream=pdf_bytes, filetype="pdf") if pdf_bytes else fitz.open(pdf_path)
     skip = set(range(1, skip_pages + 1)) if isinstance(skip_pages, int) else set(skip_pages)
 
+    def wants_ocr(page):
+        if ocr == "always":
+            return True
+        if ocr == "never":
+            return False
+        return needs_ocr(page) or page_is_scanned(page)
+
     # scanned pages: render them here, OCR them in parallel in the background
     ocr_pages = [pno for pno, page in enumerate(doc, start=1)
-                 if pno not in skip and needs_ocr(page)]
+                 if pno not in skip and wants_ocr(page)]
     ocr_jobs, pool = {}, None
     if ocr_pages:
         tesseract = find_tesseract()
@@ -278,28 +303,241 @@ def extract(pdf_path=None, pdf_bytes=None, progress=None, skip_pages=SKIP_FIRST_
         for pno in ocr_pages:
             ocr_jobs[pno] = pool.submit(ocr_words, *render_for_ocr(doc[pno - 1]), tesseract)
 
-    rows = []
+    pages = []          # (text-layer cards or None, OCR cards or None) per page
+    count = 0
     try:
         for pno, page in enumerate(doc, start=1):
             if progress:
-                progress(pno - 1, len(doc), len(rows))
+                progress(pno - 1, len(doc), count)
             if pno in skip:
                 continue
+            text_cards = ocr_cards = None
+            if not needs_ocr(page) and ocr != "always":
+                words = [w[:5] for w in page.get_text("words")]
+                text_cards = parse_page(words, page_header(page.get_text()),
+                                        page.rect.width, pno)
             if pno in ocr_jobs:
                 words = repair_ocr_epics(ocr_jobs[pno].result())
-                header = page_header(words_to_text(words))
-            else:
-                words = [w[:5] for w in page.get_text("words")]
-                header = page_header(page.get_text())
-            rows.extend(parse_page(words, header, page.rect.width, pno))
+                ocr_cards = parse_page(words, page_header(words_to_text(words)),
+                                       page.rect.width, pno)
+            pages.append((text_cards, ocr_cards))
+            count += max(len(text_cards or []), len(ocr_cards or []))
     finally:
         if pool:
             pool.shutdown(cancel_futures=True)
 
+    vocab = build_vocab(pages)
+    rows = []
+    for text_cards, ocr_cards in pages:
+        rows.extend(merge_page(text_cards, ocr_cards, vocab))
+
     if progress:
         progress(len(doc), len(doc), len(rows))
     fill_missing_serials(rows)
+    add_notes(rows)
     return rows
+
+
+def add_notes(rows):
+    """Explain rows worth a second look in a 'Note' column (values are not changed)."""
+    for r in rows:
+        notes = []
+        name, rel = r["Name"].split(), r["Relative Name"].split()
+        if name and rel:
+            a, b = _key(name[-1]), _key(rel[-1])
+            # same family name spelt two ways in the PDF itself ("Mali" / "Malai",
+            # "Pawar" / "Pruvar"): kept as printed, flagged for a human to decide
+            if a != b and min(len(a), len(b)) >= 3 and a[0] == b[0] and \
+                    difflib.SequenceMatcher(None, a, b).ratio() >= 0.5:
+                notes.append(f"Surname spelt differently in the PDF: '{name[-1]}' / "
+                             f"'{rel[-1]}'")
+        if r["Age"] in ("", None):
+            notes.append("Age not read")
+        elif not _valid_age(r["Age"]):
+            notes.append(f"Age {r['Age']} looks wrong (check the PDF)")
+        if r["Gender"] not in ("Male", "Female", "Third Gender"):
+            notes.append("Gender not read")
+        if not r["Name"] or not r["Relative Name"]:
+            notes.append("Name missing")
+        r["Note"] = "; ".join(notes)
+
+
+# ---- combining the PDF's own text with our OCR ----
+NAME_FIELDS = ("Name", "Relative Name")
+NAME_DEBRIS_RE = re.compile(r"^[a-z]{0,2}a?me[.,]?[a-z]?$|^name$", re.I)   # "ame:", "me.", "wame.y"
+JUNK = ",.;:|!*\u201c\u201d\"'`~=_-\u2018\u2019"
+
+
+def clean_tokens(text, house=False, keep_punct=False):
+    """Split a field into words, dropping label debris and stray OCR symbols.
+    keep_punct keeps commas/dots printed in names ("Bramha, Hatagade") - used for
+    the PDF's own text; OCR adds stray dots and commas, so they go there."""
+    out = []
+    for tok in str(text or "").translate(CYRILLIC_FIX).split():
+        if house:
+            # house numbers keep their punctuation ("Plot No. 32,", "Hari V. N.");
+            # only drop a leftover label word and tokens that are pure symbols
+            if not out and re.match(r"^(Num\w*|Number)[:.]?$", tok, re.I):
+                continue                                # "Number Girja Pamp" -> "Girja Pamp"
+            if not out:
+                tok = tok.lstrip(":;.,")
+            if re.search(r"\w", tok):
+                out.append(tok)
+            continue
+        had_colon = ":" in tok or ";" in tok
+        if had_colon:
+            tok = re.split(r"[:;]", tok)[-1]            # "Name:Vaishali" -> "Vaishali"
+        if NAME_DEBRIS_RE.match(tok) and (had_colon or "." in tok or tok.lower() in ("ame", "name")):
+            continue
+        if re.search(r"[A-Za-z]", tok):
+            tok = tok.replace("|", "I")                 # "PALLAV|" -> "PALLAVI"
+        tok = tok.strip(JUNK.replace(",", "").replace(".", "") if keep_punct else JUNK)
+        if tok and re.search(r"\w", tok):
+            out.append(tok)
+    return out
+
+
+def _is_name_word(tok):
+    """Words that can't be part of a person's name: numbers, house-label pieces."""
+    return not re.search(r"\d", tok) and not re.match(r"^Hou\w*$|^Number$", tok, re.I)
+
+
+def _key(tok):
+    return re.sub(r"\W", "", tok.lower())
+
+
+def _near(a, b):
+    a, b = _key(a), _key(b)
+    return a == b or (min(len(a), len(b)) >= 4 and _prefix_distance(a, b) <= 2)
+
+
+def build_vocab(pages):
+    """How often each name word occurs in the whole document (both readings)."""
+    vocab = {}
+    for cards in (c for pair in pages for c in pair if c):
+        for rec in cards:
+            for f in NAME_FIELDS:
+                for tok in clean_tokens(rec[f]):
+                    k = _key(tok)
+                    vocab[k] = vocab.get(k, 0) + 1
+    return vocab
+
+
+def choose_word(t, o, vocab):
+    """Pick between the text-layer word t and the OCR word o."""
+    tk, ok = _key(t), _key(o)
+    if tk == ok:
+        return t
+    if len(ok) > len(tk) and ok.startswith(tk) and o.isalpha():
+        return o                         # text layer cut the word short: "Pati" -> "Patil"
+    if not o.replace(".", "").isalpha():
+        return t                         # OCR word has digits/symbols in it
+    if not t.replace(".", "").isalpha():
+        return o
+    # OCR wins only when its spelling is clearly more common in this roll
+    # ("Ishag" -> "Ishaq"), not on a tie ("Shauqat" read by OCR as "Shaugat")
+    return o if vocab.get(ok, 0) >= 2 * vocab.get(tk, 0) + 1 else t
+
+
+def merge_text(t_text, o_text, vocab, house=False):
+    """Combine two readings of one field word by word."""
+    tt, ot = clean_tokens(t_text, house, keep_punct=True), clean_tokens(o_text, house)
+    if house:
+        # the text layer is more exact for numbers ("180/2B" vs OCR "180/28"); OCR only
+        # fills in a house number the text layer does not have at all
+        if not ot and len(tt) == 1 and len(_key(tt[0])) <= 3 and not re.search(r"\d", tt[0]) \
+                and o_text is not None and tt[0].islower():
+            return ""          # stray word of the hidden text layer ("har"); OCR sees nothing
+        if ot:                 # stray ".197" in front of "187" that OCR does not see
+            okeys = {_key(x) for x in ot}
+            tt = [x for x in tt if not (re.match(r"^[.,]\w", x) and _key(x) not in okeys)]
+        return " ".join(tt) if tt else " ".join(ot)
+    if not tt or not ot:
+        return " ".join(tt or ot)
+    sm = difflib.SequenceMatcher(None, [_key(x) for x in tt], [_key(x) for x in ot],
+                                 autojunk=False)
+    out = []                       # (word, only_in_text_layer)
+    for op, i1, i2, j1, j2 in sm.get_opcodes():
+        if op == "equal":
+            out += [(w, False) for w in tt[i1:i2]]
+            continue
+        n = min(i2 - i1, j2 - j1) if op == "replace" else 0
+        for a, b in zip(tt[i1:i1 + n], ot[j1:j1 + n]):
+            out.append((choose_word(a, b, vocab), False))
+        out += [(w, True) for w in tt[i1 + n:i2]]
+        # words only OCR has are skipped: they are mostly text from neighbouring lines
+    # words only the text layer has: drop non-name words and doubled/broken copies of
+    # a neighbour ("syama syama", "Shimpi Shimni", "GA GAJANAN"); keep the rest
+    final = []
+    for i, (tok, t_only) in enumerate(out):
+        if t_only:
+            nxt = out[i + 1][0] if i + 1 < len(out) else ""
+            nxt_kept = i + 1 < len(out) and not out[i + 1][1]
+            if (not _is_name_word(tok)
+                    or any(_near(tok, w) for w in final)
+                    or (nxt_kept and _near(tok, nxt))
+                    or any(_near(tok, w) for w, o in out[i + 1:] if not o)
+                    or (len(_key(tok)) <= 2 and _key(nxt).startswith(_key(tok)))):
+                continue
+        final.append(tok)
+    return " ".join(final)
+
+
+def _valid_age(v):
+    return isinstance(v, int) and 18 <= v <= 120
+
+
+def merge_record(t, o, vocab):
+    if o is None:
+        return t
+    rec = dict(t)
+    for f in NAME_FIELDS:
+        rec[f] = merge_text(t[f], o[f], vocab)
+    rec["House Number"] = merge_text(t["House Number"], o["House Number"], vocab, house=True)
+    if not _valid_age(t["Age"]) and _valid_age(o["Age"]):
+        rec["Age"] = o["Age"]
+    for f in ("Gender", "Relation Type", "Serial No", "Assembly Constituency", "Section",
+              "Part No"):
+        if rec[f] in ("", None):
+            rec[f] = o[f]
+    return rec
+
+
+def merge_page(text_cards, ocr_cards, vocab):
+    if text_cards is None or ocr_cards is None:
+        cards = text_cards if ocr_cards is None else ocr_cards
+        if ocr_cards is not None:        # OCR only: still remove label debris
+            for rec in cards:
+                for f in NAME_FIELDS:
+                    rec[f] = " ".join(clean_tokens(rec[f]))
+                rec["House Number"] = " ".join(clean_tokens(rec["House Number"], house=True))
+        return [_strip_pos(c) for c in cards or []]
+    # pair the two readings of a card by where it sits on the page, not by EPIC:
+    # OCR can misread an EPIC digit ("NIE7776909" for "NIE7776906")
+    def same_card(t, o):
+        return abs(t["_x"] - o["_x"]) < 100 and abs(t["_y"] - o["_y"]) < 40
+
+    unused = list(ocr_cards)
+    merged = []
+    for t in text_cards:
+        o = next((o for o in unused if same_card(t, o)), None)
+        if o is not None:
+            unused.remove(o)
+        merged.append(merge_record(t, o, vocab))
+    merged += unused                     # cards whose EPIC the text layer does not have
+    # reading order: cards whose EPIC lines are within 50 units form one row, then left->right
+    merged.sort(key=lambda c: c["_y"])
+    row, last = -1, None
+    for c in merged:
+        if last is None or c["_y"] - last > 50:
+            row += 1
+        c["_row"], last = row, c["_y"]
+    merged.sort(key=lambda c: (c["_row"], c["_x"]))
+    return [_strip_pos(c) for c in merged]
+
+
+def _strip_pos(c):
+    return {k: v for k, v in c.items() if not k.startswith("_")}
 
 
 def parse_page(words, header, page_width, pno):
@@ -339,7 +577,7 @@ def parse_page(words, header, page_width, pno):
 
         rec = parse_card(group_lines(body))
         rec.update({"Serial No": int(serial) if serial else "", "EPIC No": e[4],
-                    "Page": pno, **header})
+                    "Page": pno, **header, "_y": e[1], "_x": e[0]})
         rows.append(rec)
     return rows
 

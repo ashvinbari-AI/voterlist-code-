@@ -214,7 +214,8 @@ serials = df["Serial No"].tolist()
 serial_gaps = sum(1 for a, b in zip(serials, serials[1:]) if b != a + 1)
 review_mask = ((df["Relative Name"] == "") | (df["Name"] == "") |
                (pd.to_numeric(df["Age"], errors="coerce").fillna(0).lt(18)) |
-               (~df["Gender"].isin(["Male", "Female", "Third Gender"])))
+               (~df["Gender"].isin(["Male", "Female", "Third Gender"])) |
+               (df["Note"].fillna("") != ""))
 
 cols = st.columns(4)
 cols[0].metric("Voters", f"{len(df):,}", border=True)
@@ -265,8 +266,9 @@ with all_tab:
 
 with review_tab:
     if review_mask.any():
-        st.caption("Rows with a missing name or relative, age under 18, or unknown gender. "
-                   "Check these against the PDF page shown.")
+        st.caption("Rows with a missing name or relative, age under 18, unknown gender, or "
+                   "a note (for example a surname the PDF itself spells two ways). "
+                   "Check these against the PDF page shown. Values are kept as printed.")
         st.dataframe(df[review_mask], hide_index=True, column_config=col_cfg)
     else:
         st.success("Every row has a name, relative, valid age and gender.",
