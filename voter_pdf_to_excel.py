@@ -162,7 +162,8 @@ OCR_WORKERS = max(1, min(4, (os.cpu_count() or 2) - 1))
 
 
 def find_tesseract():
-    for p in (shutil.which("tesseract"), r"C:\Program Files\Tesseract-OCR\tesseract.exe",
+    for p in (shutil.which("tesseract"), "/usr/bin/tesseract", "/usr/local/bin/tesseract",
+              r"C:\Program Files\Tesseract-OCR\tesseract.exe",
               r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe"):
         if p and Path(p).exists():
             return p
@@ -297,8 +298,11 @@ def extract(pdf_path=None, pdf_bytes=None, progress=None, skip_pages=SKIP_FIRST_
     if ocr_pages:
         tesseract = find_tesseract()
         if not tesseract:
-            raise RuntimeError("This PDF is scanned images and needs OCR, but Tesseract OCR is "
-                               "not installed (https://github.com/UB-Mannheim/tesseract/wiki).")
+            raise RuntimeError(
+                "This PDF is scanned images and needs OCR, but Tesseract OCR is not installed. "
+                "On Streamlit Cloud: keep packages.txt (tesseract-ocr) in the repo root and "
+                "reboot the app. On Windows: install it from "
+                "https://github.com/UB-Mannheim/tesseract/wiki")
         pool = ThreadPoolExecutor(OCR_WORKERS)
         for pno in ocr_pages:
             ocr_jobs[pno] = pool.submit(ocr_words, *render_for_ocr(doc[pno - 1]), tesseract)
